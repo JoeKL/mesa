@@ -1069,8 +1069,15 @@ hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
       csv_options.shuffle_local_ids_for_quad_derivatives = true;
    }
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
-   if (lower_compute_derivatives)
+   if (lower_compute_derivatives) {
+      /* The lowering folds a shader bias into the gradients, where
+       * hk_lower_nir_ex() no longer finds it, so clamp it here. A sampler's
+       * bias scales the gradients later and is not part of this clamp. */
+      const float max_bias = vk_pdev->properties.maxSamplerLodBias;
+      NIR_PASS(_, nir, hk_nir_mark_shader_lod_bias, max_bias);
+      NIR_PASS(_, nir, hk_nir_clamp_lod_bias, max_bias);
       NIR_PASS(_, nir, agx_nir_lower_compute_derivatives);
+   }
 }
 
 static void
@@ -15590,6 +15597,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                   agx_chip_descriptor_generation(dev->dev.chip));
       }
    }
+   NIR_PASS(_, nir, hk_nir_clamp_lod_bias,
+            hk_device_physical(dev)->vk.properties.maxSamplerLodBias);
    NIR_PASS(_, nir, hk_nir_clear_combined_bias_flags);
    if (min_lod_mask) {
       NIR_PASS(_, nir, hk_nir_lower_image_view_min_lod_post_desc_masked,
@@ -16058,6 +16067,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
+   NIR_PASS(_, nir, hk_nir_mark_shader_lod_bias,
+            hk_device_physical(dev)->vk.properties.maxSamplerLodBias);
+
    /* An immutable sampler's bias is known here, so only the other samplers
     * load theirs, below or in a twin compiled once a biased sampler exists.
     * hk_nir_lod_bias_trigger_mask() uses the same lookup. */

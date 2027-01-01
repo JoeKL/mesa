@@ -1081,6 +1081,85 @@ hk_nir_lower_g17p_sampler_bias_post_desc(nir_shader *nir,
    return progress;
 }
 
+static bool
+mark_shader_lod_bias_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_txb ||
+       (tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_BIAS))
+      return false;
+
+   tex->backend_flags |= HK_TEXTURE_FLAG_CLAMP_BIAS;
+
+   /* A constant beyond twice the limit puts the sum out of range for every
+    * valid sampler bias, and so does twice the limit. This keeps the fp16 sum
+    * finite. */
+   const float limit = 2.0f * *(const float *)data;
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (idx >= 0 && nir_src_is_const(tex->src[idx].src)) {
+      nir_def *bias = tex->src[idx].src.ssa;
+      const float value = nir_src_as_float(tex->src[idx].src);
+      if (fabsf(value) > limit) {
+         b->cursor = nir_before_instr(&tex->instr);
+         nir_src_rewrite(
+            &tex->src[idx].src,
+            nir_imm_floatN_t(b, copysignf(limit, value), bias->bit_size));
+      }
+   }
+   return true;
+}
+
+/* Mark the samples with a shader bias for hk_nir_clamp_lod_bias(), and limit
+ * constant ones to what the clamp of an fp16 sum can take. Run this
+ * before a software sampler bias turns unbiased samples into biased ones: the
+ * bias of a sampler alone is within the limit
+ * (VUID-VkSamplerCreateInfo-mipLodBias-01069) and needs no clamp. */
+bool
+hk_nir_mark_shader_lod_bias(nir_shader *nir, float max_bias)
+{
+   return nir_shader_tex_pass(nir, mark_shader_lod_bias_tex,
+                              nir_metadata_control_flow, &max_bias);
+}
+
+static bool
+clamp_lod_bias_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (!(tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_BIAS))
+      return false;
+
+   tex->backend_flags &= ~HK_TEXTURE_FLAG_CLAMP_BIAS;
+
+   const float max_bias = *(const float *)data;
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (idx < 0)
+      return true;
+
+   nir_def *bias = tex->src[idx].src.ssa;
+   const nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(bias, 0));
+   if (nir_scalar_is_const(s) && fabsf(nir_scalar_as_float(s)) <= max_bias)
+      return true;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_src_rewrite(
+      &tex->src[idx].src,
+      nir_fclamp(b, bias, nir_imm_floatN_t(b, -max_bias, bias->bit_size),
+                 nir_imm_floatN_t(b, max_bias, bias->bit_size)));
+   return true;
+}
+
+/* Vulkan clamps the sum of the sampler's and the shader's bias to
+ * +-maxSamplerLodBias before adding it to the level of detail ("LOD
+ * Operation"). The hardware applies whatever bias it gets, so clamp the marked
+ * samples. Run this once the sampler's bias is added. Not covered: the AGX3
+ * samplers that hold a bias themselves add it behind the clamp for depth
+ * comparisons, and AGX3D turns a sample with a shader minimum LOD into one
+ * with an explicit level before the clamp. */
+bool
+hk_nir_clamp_lod_bias(nir_shader *nir, float max_bias)
+{
+   return nir_shader_tex_pass(nir, clamp_lod_bias_tex,
+                              nir_metadata_control_flow, &max_bias);
+}
+
 bool
 hk_nir_clear_combined_bias_flags(nir_shader *nir)
 {

@@ -12,6 +12,7 @@
  */
 
 #include <ftw.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2586,6 +2587,164 @@ test_gen4_fold_known_bias_nir(void)
    glsl_type_singleton_decref();
 }
 
+static nir_def *
+tex_bias(const nir_tex_instr *tex)
+{
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   CHECK(src >= 0);
+   return tex->src[src].src.ssa;
+}
+
+/* Returns x of fmin(fmax(x, -max), max), or NULL for any other value. */
+static nir_def *
+clamped_value(nir_def *def, float max)
+{
+   const nir_scalar min = nir_get_scalar(def, 0);
+   if (!nir_scalar_is_alu(min) || nir_scalar_alu_op(min) != nir_op_fmin)
+      return NULL;
+   const nir_scalar fmax = nir_scalar_chase_alu_src(min, 0);
+   const nir_scalar upper = nir_scalar_chase_alu_src(min, 1);
+   CHECK(nir_scalar_is_const(upper) && nir_scalar_as_float(upper) == max);
+   CHECK(nir_scalar_is_alu(fmax) && nir_scalar_alu_op(fmax) == nir_op_fmax);
+   const nir_scalar lower = nir_scalar_chase_alu_src(fmax, 1);
+   CHECK(nir_scalar_is_const(lower) && nir_scalar_as_float(lower) == -max);
+   return nir_scalar_chase_alu_src(fmax, 0).def;
+}
+
+/* The sum of the sampler's and the shader's bias is clamped once, and only
+ * where it can be out of range. */
+static void
+test_clamp_lod_bias_nir(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   static const float max = 15.0f;
+   glsl_type_singleton_init_or_ref();
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &opts,
+                                                  "clamp_lod_bias");
+   nir_tex_instr *plain = build_bias_tex(&b, nir_texop_tex, false, 0, 0.0f);
+   nir_tex_instr *level = build_bias_tex(&b, nir_texop_txl, false, 0, 40.0f);
+   nir_tex_instr *small = build_bias_tex(&b, nir_texop_txb, false, 0, -max);
+   nir_tex_instr *large = build_bias_tex(&b, nir_texop_txb, false, 0, 70000.0f);
+   nir_tex_instr *loaded = build_bias_tex(&b, nir_texop_txb, false, 0, 0.0f);
+   b.cursor = nir_before_instr(&loaded->instr);
+   nir_def *value = nir_channel(&b, nir_load_frag_coord(&b), 0);
+   nir_src_rewrite(
+      &loaded->src[nir_tex_instr_src_index(loaded, nir_tex_src_bias)].src,
+      value);
+
+   CHECK(hk_nir_mark_shader_lod_bias(b.shader, max));
+   CHECK(!hk_nir_mark_shader_lod_bias(b.shader, max));
+   CHECK(plain->backend_flags == 0 && level->backend_flags == 0);
+   CHECK(const_tex_src(small, nir_tex_src_bias, 0) == -max);
+   CHECK(const_tex_src(large, nir_tex_src_bias, 0) == 2.0f * max);
+
+   /* Without a sampler bias. */
+   nir_shader *unbiased = nir_shader_clone(NULL, b.shader);
+   CHECK(hk_nir_clamp_lod_bias(unbiased, max));
+   CHECK(!hk_nir_clamp_lod_bias(unbiased, max));
+   nir_opt_constant_folding(unbiased);
+   nir_validate_shader(unbiased, "after clamping the shader bias");
+   unsigned seen = 0;
+   nir_foreach_function_impl(impl, unbiased) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            CHECK(tex->backend_flags == 0);
+            if (seen == 0)
+               CHECK(tex->op == nir_texop_tex);
+            else if (seen == 1)
+               CHECK(const_tex_src(tex, nir_tex_src_lod, 0) == 40.0f);
+            else if (seen == 2)
+               CHECK(const_tex_src(tex, nir_tex_src_bias, 0) == -max);
+            else if (seen == 3)
+               CHECK(const_tex_src(tex, nir_tex_src_bias, 0) == max);
+            else
+               CHECK(clamped_value(tex_bias(tex), max) != NULL);
+            seen++;
+         }
+      }
+   }
+   CHECK(seen == 5);
+   ralloc_free(unbiased);
+
+   /* With the sampler's bias added before: the clamp takes the sum, and a
+    * sampler bias alone needs none. */
+   nir_lower_tex_options lower = {.lower_sampler_lod_bias = true};
+   CHECK(nir_lower_tex(b.shader, &lower));
+   CHECK(hk_nir_clamp_lod_bias(b.shader, max));
+   nir_validate_shader(b.shader, "after clamping the sum");
+   CHECK(plain->op == nir_texop_txb);
+   CHECK(clamped_value(tex_bias(plain), max) == NULL);
+   nir_tex_instr *const sums[] = {small, large, loaded};
+   for (unsigned i = 0; i < ARRAY_SIZE(sums); ++i) {
+      nir_def *sum = clamped_value(tex_bias(sums[i]), max);
+      CHECK(sum != NULL);
+      const nir_scalar add = nir_get_scalar(sum, 0);
+      CHECK(nir_scalar_is_alu(add) && nir_scalar_alu_op(add) == nir_op_fadd);
+   }
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+static bool
+has_const(nir_shader *nir, float value)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_load_const)
+               continue;
+            const nir_load_const_instr *c = nir_instr_as_load_const(instr);
+            for (unsigned i = 0; i < c->def.num_components; ++i) {
+               if (c->def.bit_size == 32 && c->value[i].f32 == value)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+/* Compute derivatives turn a shader bias into a factor of the gradients, which
+ * must be that of the clamped bias. */
+static void
+test_clamp_compute_derivative_bias(void)
+{
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(AGX_CHIP_G13X, &instance, &pdev, &dev);
+   pdev->vk.properties.maxSamplerLodBias = 15.0f;
+   glsl_type_singleton_init_or_ref();
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "derivative_bias");
+   b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 2;
+   b.shader->info.derivative_group = DERIVATIVE_GROUP_QUADS;
+   nir_tex_instr *tex = build_bias_tex(&b, nir_texop_txb, false, 0, 40.0f);
+   b.cursor = nir_before_instr(&tex->instr);
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_src_rewrite(
+      &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src,
+      nir_u2f32(&b, nir_trim_vector(&b, id, 2)));
+   b.cursor = nir_after_instr(&tex->instr);
+   nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x10000));
+
+   hk_device_shader_ops.preprocess_nir(&pdev->vk, b.shader,
+                                       &dev->vk.robustness_state);
+   nir_validate_shader(b.shader, "after preprocessing");
+   nir_opt_constant_folding(b.shader);
+   CHECK(!has_const(b.shader, exp2f(40.0f)));
+   CHECK(has_const(b.shader, exp2f(15.0f)));
+
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+   destroy_fake_device(instance, pdev, dev);
+}
+
 static bool
 same_code(struct hk_api_shader *a, struct hk_api_shader *b)
 {
@@ -2965,6 +3124,8 @@ main(void)
    test_post_desc_multi_sample_cache(10, false);
    test_post_desc_multi_sample_cache(10, true);
    test_gen4_fold_known_bias_nir();
+   test_clamp_lod_bias_nir();
+   test_clamp_compute_derivative_bias();
 
    /* Verify post-desc AGX3 hw-bias bcsel emits a single vectorized 2x32 global
     * load (unbiased sampler indices + bias) without speculative untaken-arm
