@@ -16093,8 +16093,11 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
-   NIR_PASS(_, nir, hk_nir_mark_shader_lod_bias,
-            hk_device_physical(dev)->vk.properties.maxSamplerLodBias);
+   const struct hk_lod_bias_clamp bias_clamp = {
+      .max_bias = hk_device_physical(dev)->vk.properties.maxSamplerLodBias,
+      .sampler_has_lod_bias = agx_chip_sampler_has_lod_bias(dev->dev.chip),
+   };
+   NIR_PASS(_, nir, hk_nir_mark_shader_lod_bias, &bias_clamp);
 
    /* An immutable sampler's bias is known here, so only the other samplers
     * load theirs, below or in a twin compiled once a biased sampler exists.

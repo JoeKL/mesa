@@ -2620,6 +2620,7 @@ test_clamp_lod_bias_nir(void)
 {
    static const nir_shader_compiler_options opts = {0};
    static const float max = 15.0f;
+   const struct hk_lod_bias_clamp clamp = {.max_bias = max};
    glsl_type_singleton_init_or_ref();
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &opts,
@@ -2635,8 +2636,8 @@ test_clamp_lod_bias_nir(void)
       &loaded->src[nir_tex_instr_src_index(loaded, nir_tex_src_bias)].src,
       value);
 
-   CHECK(hk_nir_mark_shader_lod_bias(b.shader, max));
-   CHECK(!hk_nir_mark_shader_lod_bias(b.shader, max));
+   CHECK(hk_nir_mark_shader_lod_bias(b.shader, &clamp));
+   CHECK(!hk_nir_mark_shader_lod_bias(b.shader, &clamp));
    CHECK(plain->backend_flags == 0 && level->backend_flags == 0);
    CHECK(const_tex_src(small, nir_tex_src_bias, 0) == -max);
    CHECK(const_tex_src(large, nir_tex_src_bias, 0) == 2.0f * max);
@@ -2717,6 +2718,42 @@ build_derivative_bias_cs(struct hk_physical_device *pdev, struct hk_device *dev,
                                        &dev->vk.robustness_state);
    nir_validate_shader(b.shader, "after preprocessing");
    return b.shader;
+}
+
+/* A sampler that holds a bias itself adds it to a depth comparison, and to any
+ * sample the software sum does not reach, behind the clamp in the shader. Such
+ * a sample keeps its shader bias. */
+static void
+test_no_clamp_before_hardware_bias(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   glsl_type_singleton_init_or_ref();
+
+   for (unsigned field = 0; field < 2; ++field) {
+      const struct hk_lod_bias_clamp clamp = {
+         .max_bias = 15.0f,
+         .sampler_has_lod_bias = field,
+      };
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "clamp_hardware_bias");
+      nir_tex_instr *color = build_bias_tex(&b, nir_texop_txb, false, 0, 22.0f);
+      nir_tex_instr *shadow = build_bias_tex(&b, nir_texop_txb, true, 0, 40.0f);
+
+      CHECK(hk_nir_mark_shader_lod_bias(b.shader, &clamp));
+      CHECK(color->backend_flags == HK_TEXTURE_FLAG_CLAMP_BIAS);
+      CHECK(shadow->backend_flags == (field ? 0 : HK_TEXTURE_FLAG_CLAMP_BIAS));
+      /* There is no sampler handle to load the bias of. */
+      if (field)
+         CHECK(!hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
+      CHECK(hk_nir_clamp_lod_bias(b.shader, 15.0f) == !field);
+      nir_opt_constant_folding(b.shader);
+      CHECK(const_tex_src(color, nir_tex_src_bias, 0) ==
+            (field ? 22.0f : 15.0f));
+      CHECK(const_tex_src(shadow, nir_tex_src_bias, 0) ==
+            (field ? 40.0f : 15.0f));
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
 }
 
 static nir_tex_instr *
@@ -3226,6 +3263,7 @@ main(void)
    test_post_desc_multi_sample_cache(10, true);
    test_gen4_fold_known_bias_nir();
    test_clamp_lod_bias_nir();
+   test_no_clamp_before_hardware_bias();
    test_clamp_compute_derivative_bias(AGX_CHIP_G13X);
    test_clamp_compute_derivative_bias(AGX_CHIP_G15S);
    test_clamp_compute_derivative_bias(AGX_CHIP_G17P);

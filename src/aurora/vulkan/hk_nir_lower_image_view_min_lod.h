@@ -73,7 +73,8 @@ struct hk_lod_bias_clamp {
    bool sampler_has_lod_bias;
 };
 
-bool hk_nir_mark_shader_lod_bias(nir_shader *nir, float max_bias);
+bool hk_nir_mark_shader_lod_bias(nir_shader *nir,
+                                 const struct hk_lod_bias_clamp *clamp);
 bool hk_nir_clamp_lod_bias(nir_shader *nir, float max_bias);
 bool hk_nir_clamp_gradient_lod_bias(nir_shader *nir,
                                     const struct hk_lod_bias_clamp *clamp);
