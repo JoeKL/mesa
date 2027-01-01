@@ -1600,8 +1600,9 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = UINT16_MAX,
       /* Without a bias field in the sampler word, shaders add the sampler's
-       * bias as an fp16 value and the full 16 of other APIs fits. The field of
-       * the later sampler words is signed 5:6 fixed point and ends below +16. */
+       * bias as an fp16 value and the full 16 of other APIs fits, also in the
+       * 12-bit operand of AGX3B (1/64 steps, -32 to +31.98). The field of the
+       * later sampler words has 11 bits in the same steps and ends below +16. */
       .maxSamplerLodBias = agx_chip_sampler_has_lod_bias(dev->chip) ? 15 : 16,
       .maxSamplerAnisotropy = 16,
       .maxViewports = HK_MAX_VIEWPORTS,
