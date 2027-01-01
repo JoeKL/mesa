@@ -1160,6 +1160,52 @@ hk_nir_clamp_lod_bias(nir_shader *nir, float max_bias)
                               nir_metadata_control_flow, &max_bias);
 }
 
+static bool
+clamp_gradient_lod_bias_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct hk_lod_bias_clamp *clamp = data;
+   if (tex->op != nir_texop_txb)
+      return false;
+
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (idx < 0 || (nir_src_is_const(tex->src[idx].src) &&
+                   nir_src_as_float(tex->src[idx].src) == 0.0))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *query = nir_build_texture_query(
+      b, tex, nir_texop_lod_bias, 1,
+      clamp->sampler_has_lod_bias ? nir_type_float32 : nir_type_float16, false,
+      false);
+   /* Select the field hk_nir_lower_descriptors() loads, and keep
+    * nir_lower_tex() from adding a bias to the query itself. */
+   nir_instr_as_tex(nir_def_instr(query))->backend_flags |=
+      AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED |
+      (clamp->sampler_has_lod_bias ? HK_TEXTURE_FLAG_COMBINED_BIAS : 0);
+
+   nir_def *sampler_bias = nir_f2f32(b, query);
+   nir_def *sum =
+      nir_fadd(b, nir_f2f32(b, tex->src[idx].src.ssa), sampler_bias);
+   sum = nir_fclamp(b, sum, nir_imm_float(b, -clamp->max_bias),
+                    nir_imm_float(b, clamp->max_bias));
+   nir_src_rewrite(&tex->src[idx].src, nir_fsub(b, sum, sampler_bias));
+   return true;
+}
+
+/* The clamp of hk_nir_clamp_lod_bias() for shaders whose derivatives
+ * agx_nir_lower_compute_derivatives() lowers. That pass turns the shader's bias
+ * into a factor of the gradients, and the sampler's bias takes effect later, as
+ * a second factor, as an addend of a level computed from the gradients, or in
+ * the hardware. Replace the shader's bias by clamp(shader + sampler) - sampler,
+ * so that the two make up the clamped sum wherever the sampler's is added. */
+bool
+hk_nir_clamp_gradient_lod_bias(nir_shader *nir,
+                               const struct hk_lod_bias_clamp *clamp)
+{
+   return nir_shader_tex_pass(nir, clamp_gradient_lod_bias_tex,
+                              nir_metadata_control_flow, (void *)clamp);
+}
+
 bool
 hk_nir_clear_combined_bias_flags(nir_shader *nir)
 {

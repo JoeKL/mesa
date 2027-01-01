@@ -2689,58 +2689,158 @@ test_clamp_lod_bias_nir(void)
    glsl_type_singleton_decref();
 }
 
-static bool
-has_const(nir_shader *nir, float value)
+/* A 2x2 quad compute shader with one sample, after preprocessing. */
+static nir_shader *
+build_derivative_bias_cs(struct hk_physical_device *pdev, struct hk_device *dev,
+                         nir_texop op, bool shadow, float bias)
 {
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_load_const)
-               continue;
-            const nir_load_const_instr *c = nir_instr_as_load_const(instr);
-            for (unsigned i = 0; i < c->def.num_components; ++i) {
-               if (c->def.bit_size == 32 && c->value[i].f32 == value)
-                  return true;
-            }
-         }
-      }
-   }
-   return false;
-}
-
-/* Compute derivatives turn a shader bias into a factor of the gradients, which
- * must be that of the clamped bias. */
-static void
-test_clamp_compute_derivative_bias(void)
-{
-   struct hk_instance *instance = NULL;
-   struct hk_physical_device *pdev = NULL;
-   struct hk_device *dev = NULL;
-   init_fake_device(AGX_CHIP_G13X, &instance, &pdev, &dev);
-   pdev->vk.properties.maxSamplerLodBias = 15.0f;
-   glsl_type_singleton_init_or_ref();
-
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "derivative_bias");
+   b.shader->info.internal = false;
    b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 2;
+   b.shader->info.workgroup_size[2] = 1;
    b.shader->info.derivative_group = DERIVATIVE_GROUP_QUADS;
-   nir_tex_instr *tex = build_bias_tex(&b, nir_texop_txb, false, 0, 40.0f);
+   nir_tex_instr *tex = build_bias_tex(&b, op, shadow, 0, bias);
    b.cursor = nir_before_instr(&tex->instr);
    nir_def *id = nir_load_global_invocation_id(&b, 32);
    nir_src_rewrite(
       &tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src,
       nir_u2f32(&b, nir_trim_vector(&b, id, 2)));
    b.cursor = nir_after_instr(&tex->instr);
-   nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x10000));
+   nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                          .base = 0, .range = 8);
+   nir_store_global(&b, &tex->def, addr);
 
    hk_device_shader_ops.preprocess_nir(&pdev->vk, b.shader,
                                        &dev->vk.robustness_state);
    nir_validate_shader(b.shader, "after preprocessing");
-   nir_opt_constant_folding(b.shader);
-   CHECK(!has_const(b.shader, exp2f(40.0f)));
-   CHECK(has_const(b.shader, exp2f(15.0f)));
+   return b.shader;
+}
 
-   ralloc_free(b.shader);
+static nir_tex_instr *
+find_tex(nir_shader *nir, nir_texop op)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_instr_as_tex(instr)->op == op)
+               return nir_instr_as_tex(instr);
+         }
+      }
+   }
+   return NULL;
+}
+
+/* The log2 of the constant factors of a sample's x gradient. */
+static float
+gradient_bias(const nir_tex_instr *tex)
+{
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_ddx);
+   CHECK(src >= 0);
+   nir_scalar s =
+      nir_scalar_chase_movs(nir_get_scalar(tex->src[src].src.ssa, 0));
+   float bias = 0.0f;
+   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fmul) {
+      const nir_scalar factor = nir_scalar_chase_alu_src(s, 1);
+      CHECK(nir_scalar_is_const(factor));
+      bias += log2f(nir_scalar_as_float(factor));
+      s = nir_scalar_chase_alu_src(s, 0);
+   }
+   return bias;
+}
+
+/* Compute derivatives turn a shader bias into a factor of the gradients, and
+ * the sampler's bias comes later. Both together must be the clamped sum. */
+static void
+test_clamp_compute_derivative_bias(enum agx_chip chip)
+{
+   static const float max = 15.0f;
+   static const struct {
+      float shader, sampler;
+   } cases[] = {
+      {1.0f, 0.0f},
+      {40.0f, 0.0f},
+      {2.0f, -1.0f},
+      /* Opposite signs that cancel to inside the limit. */
+      {22.0f, -8.0f},
+      {-22.0f, 8.0f},
+      {30.0f, -15.0f},
+      /* Sums outside. */
+      {40.0f, -8.0f},
+      {-40.0f, 8.0f},
+      {14.0f, 8.0f},
+      {-15.0f, -15.0f},
+   };
+   struct hk_instance *instance = NULL;
+   struct hk_physical_device *pdev = NULL;
+   struct hk_device *dev = NULL;
+   init_fake_device(chip, &instance, &pdev, &dev);
+   pdev->vk.properties.maxSamplerLodBias = max;
+   glsl_type_singleton_init_or_ref();
+   struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(cases); ++i) {
+      const float shader_bias = cases[i / 2].shader;
+      const float sampler_bias = cases[i / 2].sampler;
+      const bool shadow = i & 1;
+      nir_shader *nir = build_derivative_bias_cs(pdev, dev, nir_texop_txb,
+                                                 shadow, shader_bias);
+
+      /* Resolve the query to the sampler's bias, then add that bias: in the
+       * shader, or in the hardware where the sampler holds it. */
+      nir_tex_instr *query = find_tex(nir, nir_texop_lod_bias);
+      if (query) {
+         nir_builder b = nir_builder_at(nir_before_instr(&query->instr));
+         nir_def_replace(&query->def, nir_imm_floatN_t(&b, sampler_bias,
+                                                       query->def.bit_size));
+      }
+      float hardware = sampler_bias;
+      if (!agx_chip_sampler_has_lod_bias(chip)) {
+         const struct hk_known_sampler_bias known = {.bias = sampler_bias};
+         const struct hk_sampler_bias_lookup lookup = {
+            .known = known_binding0_bias,
+            .state = &known,
+            .immediate_level = true,
+         };
+         CHECK(hk_nir_fold_known_lod_bias(nir, &lookup));
+         hardware = 0.0f;
+      }
+      nir_opt_constant_folding(nir);
+      const nir_tex_instr *tex = find_tex(nir, nir_texop_txd);
+      CHECK(tex != NULL);
+      const float expected = CLAMP(shader_bias + sampler_bias, -max, max);
+      CHECK(fabsf(gradient_bias(tex) + hardware - expected) < 1e-3f);
+      ralloc_free(nir);
+
+      /* The rest of the compiler takes the query. */
+      nir = build_derivative_bias_cs(pdev, dev, nir_texop_txb, shadow,
+                                     shader_bias);
+      CHECK(count_bias_queries(nir) == 1);
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_COMPUTE,
+         .nir = nir,
+         .robustness = &dev->vk.robustness_state,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      };
+      struct vk_shader *shader = NULL;
+      CHECK(hk_device_shader_ops.compile(
+               &dev->vk, 1, &info, NULL, &dev->vk.enabled_features,
+               &dev->vk.alloc, &shader) == VK_SUCCESS);
+      destroy_shader(dev, container_of(shader, struct hk_api_shader, vk));
+   }
+
+   /* Without a shader bias there is nothing to clamp. */
+   nir_shader *nir =
+      build_derivative_bias_cs(pdev, dev, nir_texop_tex, false, 0.0f);
+   CHECK(count_bias_queries(nir) == 0);
+   nir_opt_constant_folding(nir);
+   CHECK(gradient_bias(find_tex(nir, nir_texop_txd)) == 0.0f);
+   ralloc_free(nir);
+
+   free(layout);
    glsl_type_singleton_decref();
    destroy_fake_device(instance, pdev, dev);
 }
@@ -3125,7 +3225,10 @@ main(void)
    test_post_desc_multi_sample_cache(10, true);
    test_gen4_fold_known_bias_nir();
    test_clamp_lod_bias_nir();
-   test_clamp_compute_derivative_bias();
+   test_clamp_compute_derivative_bias(AGX_CHIP_G13X);
+   test_clamp_compute_derivative_bias(AGX_CHIP_G15S);
+   test_clamp_compute_derivative_bias(AGX_CHIP_G17P);
+   test_clamp_compute_derivative_bias(AGX_CHIP_G17S);
 
    /* Verify post-desc AGX3 hw-bias bcsel emits a single vectorized 2x32 global
     * load (unbiased sampler indices + bias) without speculative untaken-arm

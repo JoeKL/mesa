@@ -1071,11 +1071,13 @@ hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
    if (lower_compute_derivatives) {
       /* The lowering folds a shader bias into the gradients, where
-       * hk_lower_nir_ex() no longer finds it, so clamp it here. A sampler's
-       * bias scales the gradients later and is not part of this clamp. */
-      const float max_bias = vk_pdev->properties.maxSamplerLodBias;
-      NIR_PASS(_, nir, hk_nir_mark_shader_lod_bias, max_bias);
-      NIR_PASS(_, nir, hk_nir_clamp_lod_bias, max_bias);
+       * hk_lower_nir_ex() no longer finds it. */
+      const struct hk_lod_bias_clamp clamp = {
+         .max_bias = vk_pdev->properties.maxSamplerLodBias,
+         .sampler_has_lod_bias = agx_chip_sampler_has_lod_bias(
+            ((struct hk_physical_device *)vk_pdev)->dev.chip),
+      };
+      NIR_PASS(_, nir, hk_nir_clamp_gradient_lod_bias, &clamp);
       NIR_PASS(_, nir, agx_nir_lower_compute_derivatives);
    }
 }
@@ -12121,6 +12123,27 @@ hk_immutable_sampler_bias(const nir_tex_instr *tex, const void *_state,
    return true;
 }
 
+/* Resolve the queries of hk_nir_clamp_gradient_lod_bias() whose sampler is
+ * immutable. */
+static bool
+fold_known_lod_bias_query(nir_builder *b, nir_tex_instr *tex, void *state)
+{
+   if (tex->op != nir_texop_lod_bias)
+      return false;
+
+   struct hk_known_sampler_bias known;
+   const struct hk_sampler *ycbcr = tex_ycbcr_sampler(tex, state);
+   if (ycbcr)
+      known.bias = ycbcr->mip_lod_bias;
+   else if (!hk_immutable_sampler_bias(tex, state, &known))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def_replace(&tex->def,
+                   nir_imm_floatN_t(b, known.bias, tex->def.bit_size));
+   return true;
+}
+
 static const struct hk_sampler *
 lookup_packed_ycbcr_sampler(nir_tex_instr *tex, const void *state)
 {
@@ -15939,6 +15962,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       .set_layout_count = set_layout_count,
       .set_layouts = set_layouts,
    };
+   /* Before the YCbCr lowerings, which would take a query for a sample. */
+   NIR_PASS(_, nir, nir_shader_tex_pass, fold_known_lod_bias_query,
+            nir_metadata_control_flow, (void *)&ycbcr_state);
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass, guard_null_ycbcr_sample,
             nir_metadata_none, (void *)&ycbcr_state);
    NIR_PASS(lowered_complex, nir, nir_shader_tex_pass, lower_packed_ycbcr_size,
