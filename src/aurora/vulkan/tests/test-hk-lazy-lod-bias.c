@@ -266,6 +266,8 @@ init_fake_device(enum agx_chip chip, struct hk_instance **instance_out,
    pdev->dev.params.num_clusters_total = 2;
    pdev->dev.params.num_cores_per_cluster = 8;
    pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.maxSamplerLodBias =
+      agx_chip_sampler_has_lod_bias(chip) ? 15.0f : 16.0f;
    pdev->vk.properties.subgroupSize = 32;
    pdev->vk.properties.minSubgroupSize = 32;
    pdev->vk.properties.maxSubgroupSize = 32;
@@ -2755,7 +2757,6 @@ gradient_bias(const nir_tex_instr *tex)
 static void
 test_clamp_compute_derivative_bias(enum agx_chip chip)
 {
-   static const float max = 15.0f;
    static const struct {
       float shader, sampler;
    } cases[] = {
@@ -2776,7 +2777,7 @@ test_clamp_compute_derivative_bias(enum agx_chip chip)
    struct hk_physical_device *pdev = NULL;
    struct hk_device *dev = NULL;
    init_fake_device(chip, &instance, &pdev, &dev);
-   pdev->vk.properties.maxSamplerLodBias = max;
+   const float max = pdev->vk.properties.maxSamplerLodBias;
    glsl_type_singleton_init_or_ref();
    struct hk_descriptor_set_layout *layout = create_sampled_layout(pdev);
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
