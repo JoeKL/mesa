@@ -4890,47 +4890,20 @@ try_hoist_trivial_switch_arm(nir_shader *shader, nir_function_impl *impl,
    return NULL;
 }
 
+/* Bottom-up, so tiny outlier arms bubble all the way up a switch tree in a
+ * single pass: the block behind an if comes after everything nested in it. A
+ * hoist removes the visited block and puts its new ifs before the next one, so
+ * the walk neither follows a removed block nor visits a new if. */
 static bool
-hoist_trivial_switch_arm_in_cf_list(nir_shader *shader, nir_function_impl *impl,
-                                    struct exec_list *list)
+hoist_trivial_switch_arms(nir_shader *shader, nir_function_impl *impl)
 {
    bool progress = false;
 
-   nir_cf_node *node = cf_list_first(list);
-   while (node) {
-      switch (node->type) {
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         /* Bottom-up so tiny outlier arms bubble all the way up a switch tree
-          * in a single pass. */
-         progress |=
-            hoist_trivial_switch_arm_in_cf_list(shader, impl, &nif->then_list);
-         progress |=
-            hoist_trivial_switch_arm_in_cf_list(shader, impl, &nif->else_list);
-
-         nir_if *replacement = try_hoist_trivial_switch_arm(shader, impl, nif);
-         if (replacement) {
-            progress = true;
-            node = nir_cf_node_next(&replacement->cf_node);
-         } else {
-            node = nir_cf_node_next(node);
-         }
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |=
-            hoist_trivial_switch_arm_in_cf_list(shader, impl, &loop->body);
-         if (nir_loop_has_continue_construct(loop))
-            progress |= hoist_trivial_switch_arm_in_cf_list(
-               shader, impl, &loop->continue_list);
-         node = nir_cf_node_next(node);
-         break;
-      }
-      default:
-         node = nir_cf_node_next(node);
-         break;
-      }
+   nir_foreach_block_safe(block, impl) {
+      nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+      if (prev && prev->type == nir_cf_node_if)
+         progress |= try_hoist_trivial_switch_arm(
+                        shader, impl, nir_cf_node_as_if(prev)) != NULL;
    }
 
    return progress;
@@ -4941,7 +4914,7 @@ normalize_switch_cf_impl(nir_shader *shader, nir_function_impl *impl)
 {
    bool progress = false;
    progress |= nest_mutually_exclusive_ifs(shader, impl);
-   progress |= hoist_trivial_switch_arm_in_cf_list(shader, impl, &impl->body);
+   progress |= hoist_trivial_switch_arms(shader, impl);
    return progress;
 }
 
